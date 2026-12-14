@@ -1,0 +1,119 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "paper-machete"
+version = "0.1.0"
+description = "MCP server for searching, reading, and analyzing arXiv papers as LLM-readable markdown, with caching and citation tools"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ian Davis" }]
+keywords = ["mcp", "arxiv", "papers", "llm"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "mcp>=2.3.0",
+    "platformdirs>=4.0",
+    "httpx>=0.27",
+    "pymupdf4llm>=0.0.17",
+]
+
+[project.optional-dependencies]
+# pandoc is GPLv2+; pypandoc-binary bundles the pandoc executable inside the
+# wheel. Keeping it optional keeps the default install MIT-only and small.
+pandoc = ["pypandoc-binary>=1.13"]
+semantic = ["sentence-transformers>=3.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "pyright>=1.1.390"]
+hifidelity = ["docling>=2.0"]
+# CPU-only torch for the hifidelity tier (the default container build). The
+# CUDA stack is opt-in via the hifidelity-cuda extra, which pulls torch from
+# the PyTorch CUDA index instead. Both markers are Linux x86_64-only: the
+# container target. On other platforms torch resolves normally (macOS/Windows
+# wheels are CPU/MPS anyway).
+hifidelity-cpu = [
+    "torch>=2.0; sys_platform == 'linux'",
+    "torchvision>=0.15; sys_platform == 'linux'",
+    "paper-machete[hifidelity]",
+]
+hifidelity-cuda = [
+    "torch>=2.0; sys_platform == 'linux'",
+    "torchvision>=0.15; sys_platform == 'linux'",
+    "paper-machete[hifidelity]",
+]
+
+[tool.uv]
+# Default to CPU-only torch wheels for the hifidelity tier: torch is pinned to
+# the PyTorch CPU index on Linux x86_64 unless the hifidelity-cuda extra is
+# requested, in which case [tool.uv.sources] routes it to the CUDA index.
+# (PyPI torch wheels for Linux ship the full CUDA stack as dependencies.)
+# unsafe-best-match: the PyTorch indexes only host torch and its CUDA deps;
+# everything else must still resolve from PyPI.
+index-strategy = "unsafe-best-match"
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "extra == 'hifidelity-cpu' and sys_platform == 'linux'" },
+    { index = "pytorch-cu128", marker = "extra == 'hifidelity-cuda' and extra != 'hifidelity-cpu' and sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cpu", marker = "extra == 'hifidelity-cpu' and sys_platform == 'linux'" },
+    { index = "pytorch-cu128", marker = "extra == 'hifidelity-cuda' and extra != 'hifidelity-cpu' and sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[project.scripts]
+paper-machete = "paper_machete.server:main"
+
+[project.urls]
+Homepage = "https://github.com/idavis/paper-machete"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/paper_machete"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: tests that hit the real arXiv API (deselected by default; pass --live to run)",
+    "persona: researcher-persona end-to-end tests against the built server (deselected by default; pass --persona to run)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pyright]
+include = ["src", "tests", "build.py"]
+pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "basic"
+reportMissingParameterType = "none"
+reportUnknownParameterType = "none"
+reportUnknownVariableType = "none"
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportPrivateUsage = "none"
+# Optional heavy extras (sentence-transformers) are imported lazily and may
+# be absent; the code degrades gracefully when they are.
+reportMissingImports = "none"

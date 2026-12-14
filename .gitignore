@@ -1,0 +1,11 @@
+.copilot-tracking/
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+tests/persona/results/

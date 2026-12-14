@@ -1,0 +1,19 @@
+{
+	"mcpServers": {
+		"paper-machete": {
+			"type": "stdio",
+			"command": "/path/to/.venv/bin/paper-machete",
+			"args": [],
+			"env": {
+				"PAPER_MACHETE_CACHE_DIR": "/path/to/.venv/.cache/paper-machete",
+				"PAPER_MACHETE_EMBED_MODEL": "all-MiniLM-L6-v2",
+				"PAPER_MACHETE_HIFIDELITY": "1",
+				"UNPAYWALL_EMAIL": "user@example.com",
+				"SEMANTIC_SCHOLAR_API_KEY": "YOUR_API_KEY"
+			},
+			"tools": [
+				"*"
+			]
+		}
+	}
+}
