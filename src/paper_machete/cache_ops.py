@@ -85,11 +85,15 @@ def list_cache(cache_root: Path) -> list[CacheEntry]:
     return entries
 
 
-def prune_sources(cache_root: Path, older_than_days: float | None = None) -> list[str]:
+def prune_sources(
+    cache_root: Path, older_than_days: float | None = None, dry_run: bool = False
+) -> list[str]:
     """Drop `source.tar.gz` and `src/` while keeping markdown.
 
     When `older_than_days` is given, only entries whose `meta.json` mtime is
-    older than that are pruned. Returns the pruned paper IDs.
+    older than that are pruned. With `dry_run`, report what would be pruned
+    without deleting anything. Returns the pruned (or, in dry-run mode,
+    would-be-pruned) paper IDs.
     """
     pruned: list[str] = []
     cutoff = time.time() - older_than_days * 86400 if older_than_days is not None else None
@@ -101,12 +105,17 @@ def prune_sources(cache_root: Path, older_than_days: float | None = None) -> lis
             meta_mtime = (entry.path / "meta.json").stat().st_mtime
             if meta_mtime >= cutoff:
                 continue
-        removed = False
         tar = entry.path / "source.tar.gz"
+        src = entry.path / "src"
+        if not (tar.exists() or src.is_dir()):
+            continue
+        if dry_run:
+            pruned.append(entry.id)
+            continue
+        removed = False
         if tar.exists():
             tar.unlink()
             removed = True
-        src = entry.path / "src"
         if src.is_dir():
             shutil.rmtree(src)
             removed = True
@@ -119,8 +128,9 @@ def get_formats(cache_root: Path, raw_id: str) -> dict:
     """Report available formats and sizes for a cached paper.
 
     Served from cache; no network. Large binaries are reported as path plus
-    size rather than inline bytes. Local PDF entries (`local:<hash>` IDs)
-    are resolved from the local cache tree.
+    size rather than inline bytes; `path` is relative to the cache root so
+    the report does not leak machine-specific absolute paths. Local PDF
+    entries (`local:<hash>` IDs) are resolved from the local cache tree.
     """
     from paper_machete.ids import normalize_id
 
@@ -130,10 +140,13 @@ def get_formats(cache_root: Path, raw_id: str) -> dict:
         formats: dict = {"id": raw_id.strip(), "source_type": "local"}
         paper_md = dest / "paper.md"
         if paper_md.exists():
-            formats["markdown"] = {"path": str(paper_md), "size": paper_md.stat().st_size}
+            formats["markdown"] = {
+                "path": str(paper_md.relative_to(cache_root)),
+                "size": paper_md.stat().st_size,
+            }
         pdf = dest / "paper.pdf"
         if pdf.exists():
-            formats["pdf"] = {"path": str(pdf), "size": pdf.stat().st_size}
+            formats["pdf"] = {"path": str(pdf.relative_to(cache_root)), "size": pdf.stat().st_size}
         return formats
 
     arxiv_id = normalize_id(raw_id)
@@ -146,14 +159,17 @@ def get_formats(cache_root: Path, raw_id: str) -> dict:
 
     paper_md = dest / "paper.md"
     if paper_md.exists():
-        formats["markdown"] = {"path": str(paper_md), "size": paper_md.stat().st_size}
+        formats["markdown"] = {
+            "path": str(paper_md.relative_to(cache_root)),
+            "size": paper_md.stat().st_size,
+        }
     pdf = dest / "paper.pdf"
     if pdf.exists():
-        formats["pdf"] = {"path": str(pdf), "size": pdf.stat().st_size}
+        formats["pdf"] = {"path": str(pdf.relative_to(cache_root)), "size": pdf.stat().st_size}
     src = dest / "src"
     if src.is_dir():
         tex_files = sorted(str(p.relative_to(src)) for p in src.rglob("*.tex"))
-        formats["latex_source"] = {"path": str(src), "tex_files": tex_files}
+        formats["latex_source"] = {"path": str(src.relative_to(cache_root)), "tex_files": tex_files}
     return formats
 
 

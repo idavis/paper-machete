@@ -1,0 +1,14 @@
+# Supply-chain hardening: 7-day dependency cooldown for `uv pip`.
+#
+# `uv pip` does not read [tool.uv] from pyproject.toml, so the cooldown
+# that build.py, the CI/release workflows, and the Dockerfile rely on is
+# declared here instead (uv.toml is discovered from the working directory
+# and its parents). Packages listed with `false` are exempt from the
+# cooldown: hatchling is the build backend, and torch/torchvision are
+# published on the PyTorch indexes' own cadence.
+#
+# The explicit --exclude-newer / UV_EXCLUDE_NEWER settings passed by the
+# workflows, build.py, and the Dockerfile take precedence over this file;
+# this file is the safety net for bare `uv pip install` invocations.
+exclude-newer = "7 days"
+exclude-newer-package = { hatchling = false, torch = false, torchvision = false }

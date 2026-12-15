@@ -101,15 +101,17 @@ class TestReadSection:
     def test_read_by_title(self, tmp_path) -> None:
         populate(tmp_path)
         client = make_client()
-        text = read_section(client, tmp_path, "2611.33214", section="Sub A")
+        text, info = read_section(client, tmp_path, "2611.33214", section="Sub A")
         assert "Alpha content." in text
         assert "Beta content" not in text
+        assert info["is_truncated"] is False
 
     def test_read_by_substring(self, tmp_path) -> None:
         populate(tmp_path)
         client = make_client()
-        text = read_section(client, tmp_path, "2611.33214", section="method")
+        text, info = read_section(client, tmp_path, "2611.33214", section="method")
         assert "Method text." in text
+        assert info["is_truncated"] is False
 
     def test_unknown_section_raises(self, tmp_path) -> None:
         populate(tmp_path)
@@ -120,21 +122,29 @@ class TestReadSection:
     def test_read_by_offset_range(self, tmp_path) -> None:
         populate(tmp_path)
         client = make_client()
-        text = read_section(client, tmp_path, "2611.33214", start=0, end=30)
+        text, info = read_section(client, tmp_path, "2611.33214", start=0, end=30)
         assert len(text) <= 30
+        assert info["is_truncated"] is False
 
     def test_no_heading_fallback_bounded(self, tmp_path) -> None:
         populate(tmp_path, markdown="x" * 5000)
         client = make_client()
-        text = read_section(client, tmp_path, "2611.33214", max_chars=100)
+        text, info = read_section(client, tmp_path, "2611.33214", max_chars=100)
         assert len(text) <= 100 + 60  # bound + truncation notice
         assert "truncated" in text
+        assert info["is_truncated"] is True
+        # content_length is the full slice length, returned_chars the window.
+        assert info["content_length"] == 5000
+        assert info["returned_chars"] == 100
 
     def test_max_chars_bound(self, tmp_path) -> None:
         populate(tmp_path)
         client = make_client()
-        text = read_section(client, tmp_path, "2611.33214", section="Intro", max_chars=5)
+        text, info = read_section(client, tmp_path, "2611.33214", section="Intro", max_chars=5)
         assert "truncated" in text
+        assert info["is_truncated"] is True
+        assert info["returned_chars"] == 5
+        assert info["content_length"] > 5
 
 
 class TestReadChunk:

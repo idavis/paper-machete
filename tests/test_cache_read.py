@@ -17,6 +17,10 @@ from paper_machete.tools_paper import register_paper_tools
 from tests.test_arxiv_client import ATOM_RESPONSE
 from tests.test_fetch import make_tar_gz
 
+# The pandoc tier is an optional extra; tests that exercise the LaTeX
+# conversion path need it installed (same convention as test_convert.py).
+pytest.importorskip("pypandoc", reason="pandoc extra not installed")
+
 
 def make_client(handler, calls: list | None = None) -> ArxivClient:
     def wrapped(request: httpx.Request) -> httpx.Response:
@@ -196,8 +200,8 @@ async def test_read_paper_tool_reports_progress(tmp_path) -> None:
             reports.append((progress, total, message))
 
     result = await tool.run({"id": "2611.33214v1"}, FakeContext())  # type: ignore[arg-type]
-    assert result[0]["text"].startswith("---")
-    assert "complete]" in result[0]["text"]
+    assert result.content[0].text.startswith("---")
+    assert "complete]" in result.content[0].text
     messages = [m for _, _, m in reports]
     assert "fetching source" in messages
     assert any("LaTeX" in (m or "") for m in messages)
@@ -223,15 +227,28 @@ async def test_read_paper_tool_bounds_and_pages(tmp_path) -> None:
     result = await tool.fn_metadata.call_fn(
         tool.fn, tool.is_async, {"id": "2611.33214", "max_chars": 100}
     )
-    text = result[0]["text"]
+    text = result.content[0].text
     assert "next_start=100" in text
-    assert "chars 100 of" in text
+    assert "chars 0-100 of" in text
+    # The structured payload carries the same pagination facts.
+    sc = result.structured_content["result"]
+    assert sc["is_truncated"] is True
+    assert sc["next_start"] == 100
+    assert sc["complete"] is False
+    # The token-budget hint estimates the returned window (~4 chars/token).
+    assert sc["approx_tokens"] == 25
+    assert sc["next_actions"][0]["tool"] == "read_paper"
+    assert sc["next_actions"][0]["args"]["start"] == 100
 
     result = await tool.fn_metadata.call_fn(
         tool.fn, tool.is_async, {"id": "2611.33214", "full": True}
     )
-    assert "complete]" in result[0]["text"]
-    assert "next_start" not in result[0]["text"]
+    assert "complete]" in result.content[0].text
+    assert "next_start" not in result.content[0].text
+    sc = result.structured_content["result"]
+    assert sc["is_truncated"] is False
+    assert sc["complete"] is True
+    assert sc["next_start"] is None
 
 
 @pytest.mark.anyio
@@ -251,15 +268,108 @@ async def test_search_paper_text_tool(tmp_path) -> None:
     result = await tool.fn_metadata.call_fn(
         tool.fn, tool.is_async, {"id": "2611.33214", "query": "ir lowering"}
     )
-    text = result[0]["text"]
+    text = result.content[0].text
     assert "2 match(es)" in text
     assert "[Intro]" in text
+    # Structured payload carries the matches with offsets and a section
+    # follow-up (union return: inside the {"result": ...} envelope).
+    sc = result.structured_content["result"]
+    assert sc["total"] == 2
+    assert sc["matches"][0]["heading"] == "Intro"
+    assert any(a["tool"] == "read_paper_section" for a in sc["next_actions"])
     assert "[Methods]" in text
 
     result = await tool.fn_metadata.call_fn(
         tool.fn, tool.is_async, {"id": "2611.33214", "query": "nonexistent"}
     )
-    assert "No matches" in result[0]["text"]
+    assert "No matches" in result.content[0].text
+    # The empty path is not a dead end: it suggests a cache-wide search.
+    actions = result.structured_content["result"]["next_actions"]
+    assert actions[0]["tool"] == "search_cache_text"
+
+
+@pytest.mark.anyio
+async def test_search_paper_text_multi_term(tmp_path) -> None:
+    """search_paper_text accepts several terms and dedupes overlaps."""
+    dest = populate_cache(tmp_path)
+    (dest / "paper.md").write_text(
+        "# Intro\n\nWe use LLMs and large language models here.\n\n"
+        "# Methods\n\nThe LLM baseline is strong.\n"
+    )
+
+    client = make_client(lambda request: pytest.fail("no network expected"))
+    server = MCPServer(name="t", version="0.0.0")
+    register_paper_tools(server, client, tmp_path)
+
+    tool = next(t for t in server._tool_manager.list_tools() if t.name == "search_paper_text")
+    # "LLM" overlaps "LLMs"; the overlap must count once.
+    result = await tool.fn_metadata.call_fn(
+        tool.fn,
+        tool.is_async,
+        {"id": "2611.33214", "query": ["LLM", "large language model"]},
+    )
+    text = result.content[0].text
+    sc = result.structured_content["result"]
+    assert sc["query"] == ["LLM", "large language model"]
+    # LLMs (Intro), large language models (Intro), LLM (Methods) = 3 matches.
+    assert sc["total"] == 3
+    matched_terms = {m["matched"] for m in sc["matches"]}
+    assert matched_terms == {"LLM", "large language model"}
+    assert "matched 'LLM'" in text or "matched 'large language model'" in text
+
+    # A single string query still works and reports one term.
+    result = await tool.fn_metadata.call_fn(
+        tool.fn, tool.is_async, {"id": "2611.33214", "query": "baseline"}
+    )
+    assert result.structured_content["result"]["query"] == ["baseline"]
+    assert result.structured_content["result"]["total"] == 1
+
+
+@pytest.mark.anyio
+async def test_search_cache_text_tool(tmp_path) -> None:
+    """search_cache_text finds matches across every cached paper, locally."""
+    dest = populate_cache(tmp_path)
+    (dest / "paper.md").write_text(
+        "# Intro\n\nThe IR lowering pass is described here.\n\n"
+        "# Methods\n\nAnother mention of the IR lowering strategy.\n"
+    )
+    # A second cached paper that also mentions the term.
+    from paper_machete.ids import normalize_id, paper_dir
+
+    other = paper_dir(tmp_path, normalize_id("2612.00002"))
+    other.mkdir(parents=True)
+    (other / "paper.md").write_text("# Results\n\nThe IR lowering pass wins here too.\n")
+    (other / "meta.json").write_text(
+        json.dumps({"id": "2612.00002", "title": "Second Paper", "arxiv_version": 1})
+    )
+
+    client = make_client(lambda request: pytest.fail("no network expected"))
+    server = MCPServer(name="t", version="0.0.0")
+    register_paper_tools(server, client, tmp_path)
+
+    tool = next(t for t in server._tool_manager.list_tools() if t.name == "search_cache_text")
+    result = await tool.fn_metadata.call_fn(tool.fn, tool.is_async, {"query": "ir lowering"})
+    text = result.content[0].text
+    assert "2 paper(s) match" in text
+    assert "2611.33214" in text
+    assert "2612.00002" in text
+    assert "[Intro]" in text
+
+    sc = result.structured_content
+    assert sc["papers_searched"] == 2
+    assert sc["papers_with_matches"] == 2
+    ids = {hit["id"] for hit in sc["results"]}
+    assert ids == {"2611.33214", "2612.00002"}
+    first = next(hit for hit in sc["results"] if hit["id"] == "2611.33214")
+    assert first["total"] == 2
+    assert first["matches"][0]["heading"] == "Intro"
+    # The follow-up points at the top hit's first matched section.
+    assert sc["next_actions"][0]["tool"] == "read_paper_section"
+
+    # No matches anywhere: helpful text, empty structured results.
+    result = await tool.fn_metadata.call_fn(tool.fn, tool.is_async, {"query": "zzz-nope"})
+    assert "No matches" in result.content[0].text
+    assert result.structured_content["results"] == []
 
 
 @pytest.mark.anyio
@@ -274,15 +384,20 @@ async def test_latex_section_tools(tmp_path) -> None:
 
     listing = next(t for t in server._tool_manager.list_tools() if t.name == "list_latex_sections")
     result = await listing.fn_metadata.call_fn(listing.fn, listing.is_async, {"id": "2611.33214"})
-    assert "\\section{Introduction}" in result[0]["text"]
-    assert "\\subsection{Scope}" in result[0]["text"]
+    assert "\\section{Introduction}" in result.content[0].text
+    assert "\\subsection{Scope}" in result.content[0].text
+    # The structured payload lists the same sections with offsets.
+    sections = result.structured_content["result"]["sections"]
+    assert any(s["title"] == "Introduction" for s in sections)
+    assert result.structured_content["result"]["next_actions"][0]["tool"] == "get_latex_section"
 
     reader = next(t for t in server._tool_manager.list_tools() if t.name == "get_latex_section")
     result = await reader.fn_metadata.call_fn(
         reader.fn, reader.is_async, {"id": "2611.33214", "section": "Methods"}
     )
-    assert "Method body." in result[0]["text"]
-    assert "Intro body." not in result[0]["text"]
+    assert "Method body." in result.content[0].text
+    assert "Intro body." not in result.content[0].text
+    assert result.structured_content["result"]["is_truncated"] is False
 
 
 @pytest.mark.live

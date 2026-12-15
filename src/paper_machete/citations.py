@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from paper_machete.arxiv_client import ArxivClient, PaperRecord
@@ -19,6 +19,18 @@ from paper_machete.ids import normalize_id, paper_dir
 
 # Related-paper results change slowly; cache briefly to respect rate limits.
 RELATED_CACHE_TTL_SECONDS: int = 6 * 3600
+
+
+@dataclass
+class RelatedRecord:
+    """A related paper plus the arXiv API signals that surfaced it.
+
+    `signals` lets a client judge relevance (shared category vs. shared
+    author vs. title-word overlap) instead of trusting the ranking alone.
+    """
+
+    record: PaperRecord
+    signals: list[str] = field(default_factory=list)
 
 
 def _bibtex_key(record: PaperRecord) -> str:
@@ -99,12 +111,13 @@ def find_related_papers(
     cache_root: Path,
     raw_id: str,
     max_results: int = 8,
-) -> list[PaperRecord]:
+) -> list[RelatedRecord]:
     """Related papers from arXiv API signals, with brief result caching.
 
-    Relatedness = category + author overlap and abstract-similarity search,
-    all through the rate-limited client. Results are cached for
-    `RELATED_CACHE_TTL_SECONDS` to respect rate limits.
+    Relatedness = category + author overlap and title-word similarity, all
+    through the rate-limited client. Each result carries the signals that
+    surfaced it. Results are cached for `RELATED_CACHE_TTL_SECONDS` to
+    respect rate limits.
     """
     arxiv_id = normalize_id(raw_id)
     cache_path = _related_cache_path(cache_root, arxiv_id.bare)
@@ -112,7 +125,12 @@ def find_related_papers(
         try:
             data = json.loads(cache_path.read_text(encoding="utf-8"))
             if time.time() - data.get("fetched_at", 0) < RELATED_CACHE_TTL_SECONDS:
-                return [PaperRecord(**r) for r in data["records"]]
+                return [
+                    RelatedRecord(
+                        record=PaperRecord(**r["record"]), signals=list(r.get("signals", []))
+                    )
+                    for r in data["records"]
+                ]
         except (json.JSONDecodeError, TypeError, KeyError):
             pass  # stale or corrupt cache: refetch
 
@@ -131,27 +149,33 @@ def find_related_papers(
         query_parts.append(f"au:{last}")
 
     seen = {seed.id}
-    related: list[PaperRecord] = []
+    related: list[RelatedRecord] = []
     if query_parts:
         query = " AND ".join(query_parts[:2])
+        signals: list[str] = []
+        if seed.primary_category:
+            signals.append(f"same category ({seed.primary_category})")
+        if seed.authors:
+            signals.append(f"shared author ({seed.authors[0].split()[-1]})")
         for record in client.search(query=query, max_results=max_results * 2):
             if record.id in seen:
                 continue
             seen.add(record.id)
-            related.append(record)
+            related.append(RelatedRecord(record=record, signals=list(signals)))
             if len(related) >= max_results:
                 break
 
-    # Signal 3: abstract-similarity search on distinctive title words.
+    # Signal 3: distinctive title words from the seed title.
     if len(related) < max_results and seed.title:
         words = [w for w in re.split(r"\W+", seed.title) if len(w) > 6][:3]
         if words:
             query = " AND ".join(f"all:{w}" for w in words)
+            title_signal = f"title words ({', '.join(words)})"
             for record in client.search(query=query, max_results=max_results):
                 if record.id in seen:
                     continue
                 seen.add(record.id)
-                related.append(record)
+                related.append(RelatedRecord(record=record, signals=[title_signal]))
                 if len(related) >= max_results:
                     break
 
@@ -161,7 +185,7 @@ def find_related_papers(
         json.dumps(
             {
                 "fetched_at": time.time(),
-                "records": [asdict(r) for r in related],
+                "records": [{"record": asdict(r.record), "signals": r.signals} for r in related],
             }
         ),
     )

@@ -108,14 +108,17 @@ class TestRelatedPapers:
         client = make_client(self._handler(calls), calls)
         related = find_related_papers(client, tmp_path, "2611.33214")
         assert related
-        assert all(r.id != "2611.33214v1" for r in related)
+        assert all(r.record.id != "2611.33214v1" for r in related)
+        # Every result says why it surfaced.
+        assert all(r.signals for r in related)
         api_calls = len(calls)
         assert api_calls >= 2  # seed + at least one search
 
-        # Second call served from cache: zero network.
+        # Second call served from cache: zero network, signals preserved.
         related2 = find_related_papers(client, tmp_path, "2611.33214")
         assert len(calls) == api_calls
-        assert [r.id for r in related2] == [r.id for r in related]
+        assert [r.record.id for r in related2] == [r.record.id for r in related]
+        assert [r.signals for r in related2] == [r.signals for r in related]
 
     def test_stale_cache_refetches(self, tmp_path) -> None:
         calls: list = []

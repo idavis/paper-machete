@@ -1,0 +1,27 @@
+# Keeps GitHub Actions SHA pins current (workflows pin full commit SHAs;
+# dependabot opens the bump PRs so the pins do not rot).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python-deps:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker-base:
+        patterns: ["*"]

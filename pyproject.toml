@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "paper-machete"
-version = "0.1.0"
+version = "0.5.0"
 description = "MCP server for searching, reading, and analyzing arXiv papers as LLM-readable markdown, with caching and citation tools"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Ian Davis" }]
 keywords = ["mcp", "arxiv", "papers", "llm"]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -30,7 +31,7 @@ dependencies = [
 # wheel. Keeping it optional keeps the default install MIT-only and small.
 pandoc = ["pypandoc-binary>=1.13"]
 semantic = ["sentence-transformers>=3.0"]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "pyright>=1.1.390"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "pyright>=1.1.390", "ruff>=0.4", "build>=1.2"]
 hifidelity = ["docling>=2.0"]
 # CPU-only torch for the hifidelity tier (the default container build). The
 # CUDA stack is opt-in via the hifidelity-cuda extra, which pulls torch from
@@ -57,6 +58,22 @@ hifidelity-cuda = [
 # everything else must still resolve from PyPI.
 index-strategy = "unsafe-best-match"
 
+# Supply-chain hardening: dependency cooldown. Refuse to install any
+# distribution published less than 7 days ago, so a freshly-published
+# (possibly compromised) version is not pulled into builds or tests
+# until it has had time to be caught. hatchling (the build backend) and
+# torch/torchvision (published on the PyTorch indexes' own cadence) are
+# exempt. NOTE: `uv pip` does not read this table - the cooldown for
+# `uv pip` lives in uv.toml (repo root) and is also passed explicitly by
+# the workflows, build.py, and the Dockerfile
+# (--exclude-newer / UV_EXCLUDE_NEWER / --uploaded-prior-to=P7D for pip).
+exclude-newer = "7 days"
+
+# `false` disables the cooldown for the listed packages (uv's syntax: the
+# value must be `false` to exempt; `true` is a parse error that makes uv
+# drop the whole setting with a warning).
+exclude-newer-package = { hatchling = false, torch = false, torchvision = false }
+
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cpu", marker = "extra == 'hifidelity-cpu' and sys_platform == 'linux'" },
@@ -82,6 +99,8 @@ paper-machete = "paper_machete.server:main"
 
 [project.urls]
 Homepage = "https://github.com/idavis/paper-machete"
+Repository = "https://github.com/idavis/paper-machete"
+Issues = "https://github.com/idavis/paper-machete/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/paper_machete"]

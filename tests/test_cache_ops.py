@@ -129,6 +129,16 @@ class TestPrune:
         assert prune_sources(tmp_path, older_than_days=30) == ["2611.33214"]
         assert (dest / "paper.md").exists()
 
+    def test_prune_dry_run_deletes_nothing(self, tmp_path) -> None:
+        dest = make_entry(tmp_path)
+        # Dry run reports the entry but leaves the sources on disk.
+        assert prune_sources(tmp_path, dry_run=True) == ["2611.33214"]
+        assert (dest / "source.tar.gz").exists()
+        assert (dest / "src").is_dir()
+        # The real run then prunes it.
+        assert prune_sources(tmp_path) == ["2611.33214"]
+        assert not (dest / "source.tar.gz").exists()
+
 
 class TestFormats:
     def test_latex_entry_formats(self, tmp_path) -> None:

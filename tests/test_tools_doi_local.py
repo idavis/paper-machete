@@ -50,6 +50,9 @@ def make_server(
 async def call(server: MCPServer[object], name: str, args: dict) -> str:
     tool = next(t for t in server._tool_manager.list_tools() if t.name == name)
     result = await tool.fn_metadata.call_fn(tool.fn, tool.is_async, args)
+    # Structured tools return a CallToolResult; text lives in its first block.
+    if hasattr(result, "content"):
+        return result.content[0].text
     return result[0]["text"]
 
 
@@ -70,6 +73,28 @@ class TestResolveDoi:
         server = make_server(tmp_path)  # scholar 404s
         text = await call(server, "resolve_doi", {"doi": "10.99999/nope"})
         assert "DOI resolution failed" in text or "Semantic Scholar error" in text
+
+    @pytest.mark.anyio
+    async def test_no_arxiv_version_suggests_oa_pdf(self, tmp_path: Path, monkeypatch) -> None:
+        # Regression: a DOI with no arXiv version but an open-access PDF used
+        # to return next_actions=[], a dead end for the calling model.
+        monkeypatch.delenv("UNPAYWALL_EMAIL", raising=False)
+        response = {
+            "paperId": "doi2",
+            "title": "Journal Only",
+            "externalIds": {"DOI": "10.1000/journal.2025"},
+            "openAccessPdf": {"url": "https://example.org/paper.pdf"},
+        }
+        server = make_server(
+            tmp_path, scholar_handler=lambda request: httpx.Response(200, json=response)
+        )
+        tool = next(t for t in server._tool_manager.list_tools() if t.name == "resolve_doi")
+        result = await tool.fn_metadata.call_fn(
+            tool.fn, tool.is_async, {"doi": "10.1000/journal.2025"}
+        )
+        actions = result.structured_content["result"]["next_actions"]
+        assert actions[0]["tool"] == "fetch_oa_pdf"
+        assert actions[0]["args"] == {"ref": "10.1000/journal.2025"}
 
 
 class TestFetchOaPdf:
@@ -125,6 +150,41 @@ class TestReadLocalPdf:
         server = make_server(tmp_path)
         text = await call(server, "read_local_pdf", {"path": str(pdf)})
         assert "Body text." in text
+
+    @pytest.mark.anyio
+    async def test_payload_does_not_leak_the_input_path(self, tmp_path: Path, stub_convert) -> None:
+        # The structured payload carries the content-hash cache key, not the
+        # input path: results can be echoed into logs or shared sessions.
+        pdf = tmp_path / "sample.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake content for hashing")
+        server = make_server(tmp_path)
+        tool = next(t for t in server._tool_manager.list_tools() if t.name == "read_local_pdf")
+        result = await tool.fn_metadata.call_fn(tool.fn, tool.is_async, {"path": str(pdf)})
+        sc = result.structured_content["result"]
+        assert "path" not in sc
+        assert len(sc["cache_key"]) == 64  # sha256 hex
+
+    @pytest.mark.anyio
+    async def test_truncated_read_pages_with_start(self, tmp_path: Path, stub_convert) -> None:
+        # A bounded local-PDF read pages with start=next_start, like read_paper.
+        pdf = tmp_path / "sample.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake content for hashing")
+        server = make_server(tmp_path)
+        tool = next(t for t in server._tool_manager.list_tools() if t.name == "read_local_pdf")
+        result = await tool.fn_metadata.call_fn(
+            tool.fn, tool.is_async, {"path": str(pdf), "max_chars": 5}
+        )
+        sc = result.structured_content["result"]
+        assert sc["is_truncated"] is True
+        assert sc["next_start"] == 5
+        # The suggested continuation carries the caller's window size, so
+        # following it pages instead of returning the default window.
+        assert sc["next_actions"][0]["args"]["start"] == 5
+        assert sc["next_actions"][0]["args"]["max_chars"] == 5
+        continuation = await tool.fn_metadata.call_fn(
+            tool.fn, tool.is_async, {"path": str(pdf), "start": 5, "max_chars": 100}
+        )
+        assert continuation.structured_content["result"]["is_truncated"] is False
 
     @pytest.mark.anyio
     async def test_missing_file_is_surfaced(self, tmp_path: Path) -> None:

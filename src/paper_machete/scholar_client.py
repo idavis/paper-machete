@@ -42,7 +42,15 @@ class ScholarError(Exception):
 
 
 class ScholarRateLimitError(ScholarError):
-    """429 from the shared unauthenticated pool; retry later or set an API key."""
+    """429 from the shared unauthenticated pool; retry later or set an API key.
+
+    `retry_after` carries the server's `Retry-After` hint (seconds) when the
+    response provided one, so callers can surface a concrete wait time.
+    """
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class ScholarNotFoundError(ScholarError):
@@ -143,10 +151,18 @@ class ScholarClient:
                 time.sleep(self._rate_limit_retry_delay)
                 continue
             if response.status_code == 429:
+                retry_after: float | None = None
+                header = response.headers.get("Retry-After")
+                if header:
+                    try:
+                        retry_after = float(header)
+                    except ValueError:
+                        retry_after = None
                 raise ScholarRateLimitError(
                     "Semantic Scholar rate limit hit. Set the "
                     f"{API_KEY_ENV} environment variable for a dedicated quota, "
-                    "or retry in a few seconds."
+                    "or retry in a few seconds.",
+                    retry_after=retry_after,
                 )
             return response
         # Unreachable: the loop either returns or raises on its last attempt.
@@ -176,24 +192,40 @@ class ScholarClient:
             return None
 
     def get_citations(
-        self, paper_ref: str, limit: int = DEFAULT_CITATION_LIMIT
-    ) -> list[ScholarPaper]:
-        """Papers that cite the given paper."""
+        self,
+        paper_ref: str,
+        limit: int = DEFAULT_CITATION_LIMIT,
+        offset: int = 0,
+    ) -> tuple[list[ScholarPaper], int | None]:
+        """Papers that cite the given paper.
+
+        Returns the page of papers plus the API-reported total citation count
+        (None when the API omits it), for pagination.
+        """
         data = self._get(
             f"/paper/{paper_ref}/citations",
-            params={"limit": str(limit), "fields": _CITATION_FIELDS},
+            params={"limit": str(limit), "offset": str(offset), "fields": _CITATION_FIELDS},
         )
-        return [_parse_paper(item.get("citingPaper", {})) for item in data.get("data", [])]
+        papers = [_parse_paper(item.get("citingPaper", {})) for item in data.get("data", [])]
+        return papers, data.get("total")
 
     def get_references(
-        self, paper_ref: str, limit: int = DEFAULT_CITATION_LIMIT
-    ) -> list[ScholarPaper]:
-        """Papers the given paper references."""
+        self,
+        paper_ref: str,
+        limit: int = DEFAULT_CITATION_LIMIT,
+        offset: int = 0,
+    ) -> tuple[list[ScholarPaper], int | None]:
+        """Papers the given paper references.
+
+        Returns the page of papers plus the API-reported total reference count
+        (None when the API omits it), for pagination.
+        """
         data = self._get(
             f"/paper/{paper_ref}/references",
-            params={"limit": str(limit), "fields": _CITATION_FIELDS},
+            params={"limit": str(limit), "offset": str(offset), "fields": _CITATION_FIELDS},
         )
-        return [_parse_paper(item.get("citedPaper", {})) for item in data.get("data", [])]
+        papers = [_parse_paper(item.get("citedPaper", {})) for item in data.get("data", [])]
+        return papers, data.get("total")
 
     def get_tldr(self, paper_ref: str) -> str | None:
         """One-sentence AI-generated summary, or None when unavailable."""
@@ -205,18 +237,24 @@ class ScholarClient:
         return str(text) if text else None
 
     def get_citation_contexts(
-        self, paper_ref: str, limit: int = DEFAULT_CITATION_LIMIT
-    ) -> list[dict[str, Any]]:
+        self, paper_ref: str, limit: int = DEFAULT_CITATION_LIMIT, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int | None]:
         """Sentences in citing papers that mention the given paper.
 
-        Each entry carries the citing paper, the mentioning sentences
-        (`contexts`), Semantic Scholar's `intents` classification, and the
-        `influential` flag.
+        Semantic Scholar has no dedicated contexts endpoint: contexts, intents,
+        and the influential flag are fields on the `/citations` endpoint, so
+        this requests those fields there. Each entry carries the citing paper,
+        the mentioning sentences (`contexts`), the `intents` classification,
+        and the `influential` flag. Returns the page plus the API-reported
+        total (None when the API omits it), for pagination.
         """
-        data = self._get(
-            f"/paper/{paper_ref}/contexts",
-            params={"limit": str(limit)},
-        )
+        params = {
+            "limit": str(limit),
+            "fields": "contexts,intents,isInfluential,title,year,externalIds",
+        }
+        if offset:
+            params["offset"] = str(offset)
+        data = self._get(f"/paper/{paper_ref}/citations", params=params)
         results: list[dict[str, Any]] = []
         for item in data.get("data", []):
             citing = item.get("citingPaper") or {}
@@ -226,13 +264,13 @@ class ScholarClient:
                         "paperId": citing.get("paperId"),
                         "title": citing.get("title"),
                         "year": citing.get("year"),
-                        "influential": item.get("influential"),
+                        "influential": item.get("isInfluential"),
                     },
                     "contexts": item.get("contexts") or [],
                     "intents": item.get("intents") or [],
                 }
             )
-        return results
+        return results, data.get("total")
 
 
 def _parse_paper(item: dict[str, Any]) -> ScholarPaper:

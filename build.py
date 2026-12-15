@@ -30,11 +30,23 @@ Global flags
                    PyTorch cu128 index instead of the CPU-only default.
   --no-cache       Pass --no-cache to the container build.
   --live           Include live arXiv API tests.
-  --strict         Fail on lint warnings as errors.
+  --strict         Fail lint on any finding (CI/release use this; the default
+                   reports without failing - use `format` to fix).
   --jobs N         Parallel workers for pytest-xdist when installed.
   -q, --quiet      Less output.
   -v, --verbose    More output.
   -h, --help       Show this help.
+
+Pass-through
+------------
+  test/lint/format/typecheck accept extra arguments after `--`, forwarded to
+  the underlying tool for targeted runs, e.g.:
+    ./build.sh test -- tests/test_ids.py -k normalize
+    ./build.sh lint -- src/paper_machete/ids.py
+    ./build.sh typecheck -- src/paper_machete/ids.py
+  For test, the arguments are appended to the pytest invocation; for lint and
+  format they replace the default target paths; for typecheck they are
+  appended to the pyright invocation.
 """
 
 from __future__ import annotations
@@ -86,6 +98,9 @@ class Options:
     quiet: bool = False
     verbose: bool = False
     dry_run: bool = False
+    # Extra arguments forwarded to the underlying tool after `--` (test/lint/
+    # format/typecheck only); e.g. `./build.sh test -- tests/test_ids.py -k ids`.
+    passthrough: list[str] = field(default_factory=list)
 
 
 class BuildError(RuntimeError):
@@ -121,10 +136,25 @@ def run(
 
 
 def venv_python(opts: Options) -> Path:
-    """Interpreter inside the project virtualenv."""
+    """Interpreter inside the project virtualenv.
+
+    Every step runs against the venv; when it does not exist yet, the
+    steps create it on demand (setup does the full dev install, the other
+    steps install just the tool they need).
+    """
+    if venv_python_or_none(opts) is None:
+        log(f"Creating virtualenv at {opts.venv}", opts)
+        run([sys.executable, "-m", "venv", str(opts.venv)], opts)
+    return venv_python_or_none(opts)  # type: ignore[return-value]
+
+
+def venv_python_or_none(opts: Options) -> Path | None:
+    """Interpreter inside the project virtualenv, or None when absent."""
     if os.name == "nt":
-        return opts.venv / "Scripts" / "python.exe"
-    return opts.venv / "bin" / "python"
+        py = opts.venv / "Scripts" / "python.exe"
+    else:
+        py = opts.venv / "bin" / "python"
+    return py if py.exists() else None
 
 
 def venv_bin(opts: Options, name: str) -> str:
@@ -139,8 +169,70 @@ def venv_module(opts: Options, module: str) -> list[str]:
     return [str(venv_python(opts)), "-m", module]
 
 
+def pip_supports_cooldown(python: Path) -> bool:
+    """Whether this interpreter's pip accepts --uploaded-prior-to (pip >= 26.1).
+
+    Older pips treat the option as unknown and exit with a usage error, so
+    the cooldown flag must only be passed when the installed pip supports
+    it. The probe runs from a scratch cwd (this script is named build.py
+    and would shadow a same-named installed package at the repo root).
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        probe = subprocess.run(
+            [str(python), "-m", "pip", "install", "--help"],
+            cwd=scratch,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    return probe.returncode == 0 and "--uploaded-prior-to" in probe.stdout
+
+
+def ensure_pip_cooldown(opts: Options, py: Path) -> None:
+    """Make sure the venv's pip supports the cooldown flag, upgrading it if not.
+
+    The pip fallback path always installs with --uploaded-prior-to=P7D,
+    which requires pip >= 26.1. When the venv's pip is older, upgrade it
+    (the cooldown applies to dependency resolution, not to upgrading pip
+    itself) and fail loudly if the upgrade cannot produce a supporting pip
+    - never silently drop the cooldown.
+    """
+    if pip_supports_cooldown(py):
+        return
+    log("venv pip lacks --uploaded-prior-to; upgrading pip", opts)
+    run([str(py), "-m", "pip", "install", "--upgrade", "pip>=26.1"], opts)
+    if not pip_supports_cooldown(py):
+        raise BuildError(
+            f"pip in {opts.venv} still does not support --uploaded-prior-to "
+            "after the upgrade; the 7-day dependency cooldown cannot be "
+            "enforced. Install uv (preferred) or upgrade pip manually."
+        )
+
+
 def venv_pip(opts: Options) -> list[str]:
-    """Install command for the venv: pip when present, else `uv pip`."""
+    """Install command for the venv: `uv pip` when uv is on PATH, else pip.
+
+    Both forms carry the 7-day dependency cooldown: uv via --exclude-newer
+    (it does not read [tool.uv] from pyproject.toml; the repo-root uv.toml
+    is a backstop for bare invocations), pip via --uploaded-prior-to
+    (pip >= 26.1; ensure_pip_cooldown upgrades an older pip on demand).
+    uv is preferred because it enforces the cooldown on every index, while
+    pip silently skips the filter on indexes without upload-time metadata.
+    """
+    uv = shutil.which("uv")
+    if uv:
+        # The explicit --exclude-newer is required: `uv pip` does not read
+        # [tool.uv] from pyproject.toml (only uv.toml / CLI / env), so the
+        # cooldown must be passed on the command line.
+        return [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            str(venv_python(opts)),
+            "--exclude-newer",
+            "7 days",
+        ]
     py = venv_python(opts)
     if (
         subprocess.run(
@@ -151,13 +243,11 @@ def venv_pip(opts: Options) -> list[str]:
         ).returncode
         == 0
     ):
-        return [str(py), "-m", "pip", "install"]
-    uv = shutil.which("uv")
-    if uv:
-        return [uv, "pip", "install", "--python", str(py)]
+        ensure_pip_cooldown(opts, py)
+        return [str(py), "-m", "pip", "install", "--uploaded-prior-to=P7D"]
     raise BuildError(
-        f"no pip in {opts.venv} and no uv on PATH; recreate the venv with "
-        "`python -m venv` or install uv"
+        f"no uv on PATH and no pip in {opts.venv}; install uv or recreate "
+        "the venv with `python -m venv`"
     )
 
 
@@ -191,42 +281,58 @@ def container_cli() -> str:
 
 def step_setup(opts: Options) -> None:
     """Create the virtualenv and install the package with dev extras."""
-    py = venv_python(opts)
-    if not py.exists():
-        log(f"Creating virtualenv at {opts.venv}", opts)
-        run([sys.executable, "-m", "venv", str(opts.venv)], opts)
+    # venv_pip upgrades an old pip to one that supports the cooldown flag.
     pip = venv_pip(opts)
-    if pip[:2] == [str(py), "-m", "pip"]:
-        run([*pip, "--upgrade", "pip"], opts)
     run([*pip, "-e", ".[dev]"], opts)
 
 
 def step_lint(opts: Options) -> None:
-    """Ruff check, plus format --check when ruff supports it."""
+    """Ruff check, plus format --check when ruff supports it.
+
+    With pass-through arguments (`-- ...`), they replace the default target
+    paths for both ruff invocations, e.g. `./build.sh lint -- src/paper_machete`.
+
+    Default (non-strict) mode reports findings without failing the step, so
+    a user can run it as a quick health check; `--strict` (used by CI and
+    the release pipeline) fails on any lint error or unformatted file.
+    `./build.sh format` rewrites everything in place.
+    """
     py = venv_python(opts)
     if not have("ruff", py):
         log("ruff not installed in the venv; installing it", opts)
         run([*venv_pip(opts), "ruff"], opts)
-    args = ["check"]
-    if opts.strict:
-        args.append("--output-format=concise")
-    run([venv_bin(opts, "ruff"), *args, "src", "tests", "build.py"], opts)
-    run([venv_bin(opts, "ruff"), "format", "--check", "src", "tests"], opts, check=False)
+    targets = opts.passthrough or ["src", "tests", "build.py"]
+    run([venv_bin(opts, "ruff"), "check", *targets], opts, check=opts.strict)
+    run([venv_bin(opts, "ruff"), "format", "--check", *targets], opts, check=opts.strict)
 
 
 def step_format(opts: Options) -> None:
-    """Rewrite source files with ruff format and ruff check --fix."""
+    """Rewrite source files with ruff format and ruff check --fix.
+
+    With pass-through arguments (`-- ...`), they replace the default target
+    paths for both ruff invocations.
+    """
     py = venv_python(opts)
     if not have("ruff", py):
         log("ruff not installed in the venv; installing it", opts)
         run([*venv_pip(opts), "ruff"], opts)
-    run([venv_bin(opts, "ruff"), "format", "src", "tests", "build.py"], opts)
-    run([venv_bin(opts, "ruff"), "check", "--fix", "src", "tests", "build.py"], opts)
+    targets = opts.passthrough or ["src", "tests", "build.py"]
+    run([venv_bin(opts, "ruff"), "format", *targets], opts)
+    run([venv_bin(opts, "ruff"), "check", "--fix", *targets], opts)
 
 
 def step_test(opts: Options) -> None:
-    """Pytest suite. Live arXiv tests are deselected unless --live."""
+    """Pytest suite. Live arXiv tests are deselected unless --live.
+
+    With pass-through arguments (`-- ...`), they are appended to the pytest
+    invocation, e.g. `./build.sh test -- tests/test_ids.py -k normalize`.
+    """
     py = venv_python(opts)
+    if not have("pytest", py) or not have("mcp", py):
+        # The suite needs the package itself plus its dev extras; a bare
+        # venv (created on demand by an earlier step) only has the tool.
+        log("dev dependencies missing from the venv; installing them", opts)
+        run([*venv_pip(opts), "-e", ".[dev]"], opts)
     args = [str(py), "-m", "pytest", "-q"]
     if opts.jobs:
         args += ["-n", str(opts.jobs)]
@@ -234,16 +340,24 @@ def step_test(opts: Options) -> None:
         args.append("-v")
     if opts.live:
         args.append("--live")
+    args += opts.passthrough
     run(args, opts)
 
 
 def step_typecheck(opts: Options) -> None:
-    """Pyright static type checking over src, tests, and build.py."""
+    """Pyright static type checking over src, tests, and build.py.
+
+    With pass-through arguments (`-- ...`), they are appended to the pyright
+    invocation, e.g. `./build.sh typecheck -- src/paper_machete/ids.py`.
+    """
     py = venv_python(opts)
-    if not have("pyright", py):
-        log("pyright not installed in the venv; installing it", opts)
-        run([*venv_pip(opts), "pyright"], opts)
-    run([venv_bin(opts, "pyright")], opts)
+    if not have("pyright", py) or not have("mcp", py):
+        # Pyright needs the package's own dependencies resolvable (mcp,
+        # httpx, ...); a bare venv (created on demand by an earlier step)
+        # only has pyright itself.
+        log("dependencies missing from the venv; installing them", opts)
+        run([*venv_pip(opts), "-e", ".[dev]"], opts)
+    run([venv_bin(opts, "pyright"), *opts.passthrough], opts)
 
 
 def step_build(opts: Options) -> None:
@@ -410,6 +524,12 @@ anyio.run(main)
                 "-i",
                 "--entrypoint",
                 "python",
+                # The image runs as the non-root `mcp` user; the handshake
+                # script is a host temp file owned by the invoking user, so
+                # run as that user's uid to keep the bind mount readable.
+                # (Docker Desktop on Windows maps host files through its VM
+                # in a way the non-root user can read, so no -u there.)
+                *(["-u", f"{os.getuid()}:{os.getgid()}"] if os.name != "nt" else []),
                 "-v",
                 f"{script}:/tmp/handshake.py:ro",
                 "-e",
@@ -503,18 +623,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-cache", action="store_true", help="pass --no-cache to the container build"
     )
     parser.add_argument("--live", action="store_true", help="include live arXiv API tests")
-    parser.add_argument("--strict", action="store_true", help="treat lint findings as errors")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail lint on any finding (CI/release use this; the default "
+        "reports without failing - use `format` to fix)",
+    )
     parser.add_argument("--jobs", type=int, default=None, help="pytest-xdist worker count")
     parser.add_argument(
         "--dry-run", action="store_true", help="print commands without running them"
     )
     parser.add_argument("-q", "--quiet", action="store_true", help="less output")
     parser.add_argument("-v", "--verbose", action="store_true", help="more output")
+    # NARGS="*" (not REMAINDER): REMAINDER swallows every later token, so
+    # `lint --strict -- src/x.py` would forward --strict to the tool. With
+    # "*", build.py's own flags parse normally and only the tokens after
+    # `--` are forwarded.
+    parser.add_argument(
+        "passthrough",
+        nargs="*",
+        metavar="-- ARGS",
+        help=(
+            "extra arguments forwarded to the underlying tool after '--' "
+            "(test/lint/format/typecheck only), e.g. "
+            "`./build.sh test -- tests/test_ids.py -k normalize`"
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Drop the leading '--' separator; everything after it is pass-through.
+    passthrough = [a for a in args.passthrough if a != "--"]
+    if args.command not in ("test", "lint", "format", "typecheck") and passthrough:
+        print(
+            f"error: pass-through arguments are only supported for test, lint, "
+            f"format, and typecheck (got: {args.command})",
+            file=sys.stderr,
+        )
+        return 2
     opts = Options(
         venv=args.venv,
         image=args.image,
@@ -529,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         quiet=args.quiet,
         verbose=args.verbose,
         dry_run=args.dry_run,
+        passthrough=passthrough,
     )
     if not opts.venv.is_absolute():
         opts.venv = ROOT / opts.venv
@@ -538,6 +687,10 @@ def main(argv: list[str] | None = None) -> int:
         "all": ["clean", "setup", "lint", "typecheck", "test", "build", "docker-test"],
     }
     steps = pipelines.get(args.command, [args.command])
+    # The package pipelines are the release gate: lint must fail on any
+    # finding there, regardless of whether --strict was passed.
+    if args.command in pipelines:
+        opts.strict = True
 
     log(f"paper-machete build: {' -> '.join(steps)}", opts)
     try:

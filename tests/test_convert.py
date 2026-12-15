@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from paper_machete.arxiv_client import PaperRecord
 from paper_machete.convert import (
     ConversionError,
+    _rewrite_media_paths,
     build_front_matter,
     convert_docling,
     convert_html,
@@ -125,6 +127,28 @@ class TestLatexTier:
         src.mkdir()
         with pytest.raises(ConversionError):
             convert_latex(src)
+
+    def test_media_paths_are_rewritten_relative(self, tmp_path) -> None:
+        # Regression: pandoc's --extract-media emits absolute paths under the
+        # extraction directory; the cache is not relocatable and the absolute
+        # path is machine-specific, so they must become src-tree-relative.
+        src = tmp_path / "src"
+        src.mkdir()
+        # Join with os.sep: on Windows the resolved path uses backslashes,
+        # which is also what pandoc emits there.
+        absolute = str(src.resolve()) + os.sep + "img" + os.sep + "fig.pdf"
+        markdown = (
+            f'<img src="{absolute}" />\n'
+            '<img src="/home/user/.cache/paper-machete/papers/2611.33214/src/img/other.pdf" />\n'
+            '<img src="other/place/img/keep.png" />\n'
+        )
+        result = _rewrite_media_paths(markdown, src)
+        expected = os.path.join("img", "fig.pdf")
+        assert f'src="{expected}"' in result
+        # A foreign absolute path under a different src/img tree is left alone.
+        assert "/home/user" in result
+        # A path that is not under the source tree is left alone.
+        assert "other/place/img/keep.png" in result
 
     def test_multi_file_inputs_inlined_from_foreign_cwd(self, tmp_path, monkeypatch) -> None:
         """Regression: pandoc resolves \\input relative to process cwd.
@@ -314,6 +338,22 @@ class TestPdfTier:
         assert result.tier == "pdf"
         assert "Hello PDF world" in result.markdown
 
+    def test_parser_diagnostics_stay_off_stdout(self, tmp_path, capsys) -> None:
+        # An MCP stdio server must keep stdout for protocol frames only:
+        # pymupdf4llm's parser diagnostics are redirected to stderr.
+        import fitz
+
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "Hello PDF world")
+        pdf_path = tmp_path / "paper.pdf"
+        doc.save(pdf_path)
+        doc.close()
+
+        convert_pdf(pdf_path)
+        captured = capsys.readouterr()
+        assert captured.out == ""
+
 
 class TestHifidelityTier:
     def test_missing_docling_raises_conversion_error(self, tmp_path, monkeypatch) -> None:
@@ -423,6 +463,7 @@ class TestCascade:
         )
 
     def test_latex_success_no_html_call(self, tmp_path) -> None:
+        pytest.importorskip("pypandoc", reason="pandoc extra not installed")
         cache = make_latex_tree(tmp_path)
         self._write_meta(cache, SourceFormat.LATEX)
         called = []
@@ -566,6 +607,7 @@ class TestCascade:
         assert "PDF fallback text" in result.markdown
 
     def test_write_paper_md_records_meta(self, tmp_path) -> None:
+        pytest.importorskip("pypandoc", reason="pandoc extra not installed")
         cache = make_latex_tree(tmp_path)
         self._write_meta(cache, SourceFormat.LATEX)
         result = convert_paper(cache, make_record(), "2611.33214")

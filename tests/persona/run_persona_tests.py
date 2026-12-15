@@ -86,7 +86,10 @@ def text_of(result) -> str:
 
 
 def is_error(result) -> bool:
-    return bool(getattr(result, "isError", False))
+    # The wire result uses the MCP `is_error` field (the SDK model attribute);
+    # checking the camelCase `isError` alias silently reported every failed
+    # call as OK.
+    return bool(getattr(result, "is_error", False))
 
 
 class Harness:
@@ -126,13 +129,26 @@ class Harness:
             env.pop(key, None)
         return env
 
-    async def call(self, tool: str, args: dict, scenario: ScenarioResult) -> str:
+    async def call(
+        self, tool: str, args: dict, scenario: ScenarioResult, *, tolerate_rate_limit: bool = False
+    ) -> str:
         t0 = time.monotonic()
         error = None
         try:
             result = await self.session.call_tool(tool, args)
             text = text_of(result)
             ok = not is_error(result)
+            if not ok and tolerate_rate_limit:
+                # A rate-limited Semantic Scholar call is an environment
+                # condition (the shared unauthenticated pool answers 429s
+                # aggressively), not a server defect: the classified,
+                # retryable error is the correct behavior. Record it as a
+                # note instead of a failure.
+                if "rate limit" in text.lower():
+                    ok = True
+                    s_note = f"{tool} rate-limited (environment condition)"
+                    if s_note not in scenario.notes:
+                        scenario.notes.append(s_note)
         except Exception as exc:  # noqa: BLE001
             text = ""
             ok = False
@@ -178,7 +194,9 @@ async def p1_compiler_ir(h: Harness, s: ScenarioResult) -> None:
     # 2. Outline + targeted section reads (state-of-the-art analysis inputs).
     for pid in IR_PAPERS:
         await h.call("get_paper_outline", {"id": pid}, s)
-    await h.call("read_paper_section", {"id": IR_PAPERS[0], "section": "Background"}, s)
+    # "Introduction" is a stable heading in the IR papers (a hardcoded
+    # "Background" broke when the paper's headings changed).
+    await h.call("read_paper_section", {"id": IR_PAPERS[0], "section": "Introduction"}, s)
     # 3. In-paper search for IR design details.
     await h.call("search_paper_text", {"id": IR_PAPERS[0], "query": "dialect"}, s)
     await h.call("search_paper_text", {"id": IR_PAPERS[1], "query": "compilation"}, s)
@@ -193,16 +211,23 @@ async def p1_compiler_ir(h: Harness, s: ScenarioResult) -> None:
         {"query": "compiler intermediate representation design tradeoffs", "max_results": 5},
         s,
     )
-    # 5. Scholar cross-check with TLDRs.
+    # 5. Scholar cross-check with TLDRs. The unauthenticated pool answers
+    # 429s aggressively; a rate-limited call is an environment condition,
+    # not a server defect (the classified retryable error is correct).
     await h.call(
-        "search_scholar", {"query": "MLIR compiler intermediate representation", "limit": 3}, s
+        "search_scholar",
+        {"query": "MLIR compiler intermediate representation", "limit": 3},
+        s,
+        tolerate_rate_limit=True,
     )
-    await h.call("get_paper_tldr", {"paper_ref": f"arXiv:{IR_PAPERS[0]}"}, s)
+    await h.call(
+        "get_paper_tldr", {"paper_ref": f"arXiv:{IR_PAPERS[0]}"}, s, tolerate_rate_limit=True
+    )
 
 
 async def p2_qec_reader(h: Harness, s: ScenarioResult) -> None:
     # Layman summary path: TLDR + abstract + outline (no full read needed).
-    await h.call("get_paper_tldr", {"paper_ref": f"arXiv:{QEC_PAPER}"}, s)
+    await h.call("get_paper_tldr", {"paper_ref": f"arXiv:{QEC_PAPER}"}, s, tolerate_rate_limit=True)
     await h.call("get_metadata", {"ids": [QEC_PAPER]}, s)
     await h.call("read_paper", {"id": QEC_PAPER, "max_chars": 4000}, s)
     await h.call("get_paper_outline", {"id": QEC_PAPER}, s)
@@ -221,7 +246,7 @@ async def p3_multi_paper_synthesis(h: Harness, s: ScenarioResult) -> None:
         "semantic_search", {"query": "efficient compiler optimization passes", "max_results": 5}, s
     )
     for pid in SYNTH_PAPERS:
-        await h.call("get_paper_tldr", {"paper_ref": f"arXiv:{pid}"}, s)
+        await h.call("get_paper_tldr", {"paper_ref": f"arXiv:{pid}"}, s, tolerate_rate_limit=True)
     # The synthesize_papers prompt should render a usable multi-paper workflow.
     result = await h.session.get_prompt("synthesize_papers", {"ids": ", ".join(SYNTH_PAPERS)})
     rendered = "\n".join(getattr(m.content, "text", "") for m in result.messages)
@@ -238,11 +263,13 @@ async def p4_followup_research(h: Harness, s: ScenarioResult) -> None:
         "get_citations",
         {"paper_ref": f"arXiv:{IR_PAPERS[0]}", "direction": "citations", "limit": 5},
         s,
+        tolerate_rate_limit=True,
     )
     await h.call(
         "get_citations",
         {"paper_ref": f"arXiv:{IR_PAPERS[0]}", "direction": "references", "limit": 5},
         s,
+        tolerate_rate_limit=True,
     )
     # Watch flow: add, check, resource read, remove.
     add_text = await h.call(
@@ -329,11 +356,14 @@ async def main() -> int:
     )
     total = sum(len(r.calls) for r in results)
     failed = sum(1 for r in results for c in r.calls if not c.ok)
+    # A scenario with recorded failures must exit non-zero: a green exit code
+    # with failures in the record is a misleading smoke signal.
+    scenario_failures = sum(len(r.failures) for r in results)
     print(f"\n{total} calls, {failed} failed. Results: {out_path}")
     for r in results:
         if r.failures:
             print(f"  {r.name} failures: {r.failures}")
-    return 0
+    return 1 if (failed or scenario_failures) else 0
 
 
 if __name__ == "__main__":

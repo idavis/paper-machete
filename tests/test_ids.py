@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from paper_machete.ids import (
+    APP_NAME,
     CACHE_DIR_ENV,
     ArxivId,
     normalize_id,
@@ -63,7 +66,11 @@ class TestResolveCacheRoot:
     def test_default_when_no_overrides(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(CACHE_DIR_ENV, raising=False)
         root = resolve_cache_root()
-        assert root.name == "paper-machete"
+        # platformdirs names the directory per-OS (e.g. "Cache" on Windows);
+        # assert it is the platform-appropriate app cache directory.
+        from platformdirs import user_cache_dir
+
+        assert root == Path(user_cache_dir(APP_NAME)).resolve()
         assert root.is_absolute()
 
 

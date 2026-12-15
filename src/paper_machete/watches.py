@@ -42,6 +42,7 @@ class Watch:
     cadence: str = "daily"  # informational hint; checks are poll-on-demand
     last_checked: float | None = None
     seen_ids: list[str] = field(default_factory=list)
+    name: str | None = None  # optional caller-chosen label
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -55,6 +56,7 @@ class Watch:
             cadence=data.get("cadence", "daily"),
             last_checked=data.get("last_checked"),
             seen_ids=list(data.get("seen_ids", [])),
+            name=data.get("name"),
         )
 
 
@@ -91,9 +93,12 @@ def add_watch(
     query: str,
     category: str | None = None,
     cadence: str = "daily",
+    name: str | None = None,
 ) -> Watch:
-    """Create a watch."""
-    watch = Watch(id=uuid.uuid4().hex[:8], query=query, category=category, cadence=cadence)
+    """Create a watch. `name` is an optional caller-chosen label."""
+    watch = Watch(
+        id=uuid.uuid4().hex[:8], query=query, category=category, cadence=cadence, name=name
+    )
     watches = load_watches(cache_root)
     watches.append(watch)
     _save_watches(cache_root, watches)

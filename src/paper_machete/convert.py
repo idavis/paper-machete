@@ -8,9 +8,11 @@ Tiers fall through gracefully with recorded warnings.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -105,6 +107,28 @@ def _normalize_math(markdown: str) -> str:
     markdown = _INLINE_MATH_RE.sub(r"$\1$", markdown)
     markdown = _DISPLAY_MATH_RE.sub(lambda m: "$$\n" + m.group(1) + "\n$$", markdown)
     return markdown
+
+
+# pandoc's --extract-media writes image references as absolute paths under
+# the extraction directory (e.g. /home/user/.cache/paper-machete/papers/ID/
+# src/img/file.pdf). The cache is not relocatable and the absolute path is
+# machine-specific, so rewrite them to paths relative to the source tree.
+# The separator class covers both / and \ so Windows paths (backslashes)
+# match too.
+_MEDIA_PATH_RE = re.compile(r"""([^\s"'(=)]*[/\\]src[/\\]img[/\\][^\s"')]+)""")
+
+
+def _rewrite_media_paths(markdown: str, src_dir: Path) -> str:
+    """Make pandoc's extracted-media references relative to the source tree."""
+    prefix = str(src_dir.resolve()) + os.sep
+
+    def replace(match: re.Match[str]) -> str:
+        path = match.group(1)
+        if path.startswith(prefix):
+            return path[len(prefix) :]
+        return path
+
+    return _MEDIA_PATH_RE.sub(replace, markdown)
 
 
 def _prepare_tex_for_pandoc(main: Path) -> str:
@@ -248,7 +272,7 @@ def convert_latex(src_dir: Path) -> ConversionResult:
         )
 
     return ConversionResult(
-        markdown=_normalize_math(markdown),
+        markdown=_rewrite_media_paths(_normalize_math(markdown), src_dir),
         tier="latex",
     )
 
@@ -309,7 +333,11 @@ def convert_pdf(pdf_path: Path) -> ConversionResult:
     import pymupdf4llm
 
     try:
-        markdown = str(pymupdf4llm.to_markdown(str(pdf_path)))
+        # pymupdf4llm prints parser diagnostics to stdout by default; an MCP
+        # stdio server must keep stdout for protocol frames only, so route
+        # them to stderr (pymupdf honors PYMUPDF_MESSAGE).
+        with contextlib.redirect_stdout(sys.stderr):
+            markdown = str(pymupdf4llm.to_markdown(str(pdf_path)))
     except Exception as exc:  # pymupdf raises various types
         raise ConversionError(f"pymupdf4llm conversion failed: {exc}") from exc
     return ConversionResult(markdown=markdown, tier="pdf")

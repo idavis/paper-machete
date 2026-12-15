@@ -13,7 +13,7 @@ WORKDIR /app
 # Optional dependency extras baked into the image (comma-separated, e.g.
 # "semantic,hifidelity"); build.py sets this via --build-arg EXTRAS.
 # The shell expands the empty value to nothing, so the default install is
-# plain `pip install .`.
+# plain `uv pip install .`.
 ARG EXTRAS=""
 
 # Install the package first so Docker layer caching survives source edits.
@@ -27,9 +27,21 @@ COPY src ./src
 # handles all resolution including torch. PIP_INDEX_URL is passed as an ENV
 # prefix on each install command so pip/uv read it as their standard
 # feed-override variable (ARG alone is not visible to subprocesses).
+#
+# Supply-chain hardening: a 7-day dependency cooldown on every install.
+# `uv pip` does not read [tool.uv] from pyproject.toml, so the cooldown is
+# passed explicitly via UV_EXCLUDE_NEWER (uv's standard env override,
+# picked up by every uv command below). The uv bootstrap is installed with
+# pip under the same cooldown: upgrade pip first (the flag needs pip >=
+# 26.1; older pips error on the unknown option), then install uv. The uv
+# pin is a floor for reproducibility (Dependabot keeps it current), not a
+# security boundary.
 ARG TORCH_INDEX_URL=""
 ARG PIP_INDEX_URL=""
-RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip install --no-cache-dir uv
+ENV UV_EXCLUDE_NEWER="7 days"
+RUN PIP_INDEX_URL="${PIP_INDEX_URL}" \
+    && pip install --no-cache-dir --upgrade "pip>=26.1" \
+    && pip install --no-cache-dir --uploaded-prior-to=P7D "uv>=0.9"
 RUN if [ -n "${EXTRAS}" ]; then \
         if [ -n "${PIP_INDEX_URL}" ]; then \
             PIP_INDEX_URL="${PIP_INDEX_URL}" \
@@ -43,7 +55,7 @@ RUN if [ -n "${EXTRAS}" ]; then \
         fi; \
     else \
         PIP_INDEX_URL="${PIP_INDEX_URL}" \
-        pip install --no-cache-dir .; \
+        uv pip install --system --index-strategy unsafe-best-match .; \
     fi
 
 # When the hifidelity extra is baked in, keep docling's model weights on the

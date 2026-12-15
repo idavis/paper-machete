@@ -42,5 +42,10 @@ MAX_ERROR_SUGGESTIONS: int = 20
 # Abstract snippet length in rendered search results (chars).
 ABSTRACT_SNIPPET_CHARS: int = 200
 
+# Abstract snippet length in Semantic Scholar results (chars). Scholar
+# abstracts are often longer than arXiv's, and a page of results multiplies
+# them, so the bound keeps a search page readable for a model.
+SCHOLAR_SNIPPET_CHARS: int = 400
+
 # Default per-watch result count when checking topic watches.
 DEFAULT_WATCH_RESULTS: int = 20

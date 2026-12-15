@@ -35,22 +35,26 @@ CONTEXTS_RESPONSE = {
         {
             "contexts": ["The transformer is widely used."],
             "intents": ["background"],
-            "influential": True,
+            "isInfluential": True,
             "citingPaper": {"paperId": "c1", "title": "Citing Paper", "year": 2020},
         }
     ]
 }
 
 CITATIONS_RESPONSE = {
+    "offset": 0,
+    "next": 1,
     "data": [
         {"citingPaper": {"paperId": "c1", "title": "Citing Paper", "year": 2020}},
-    ]
+    ],
 }
 
 REFERENCES_RESPONSE = {
+    "offset": 0,
+    "next": 1,
     "data": [
         {"citedPaper": {"paperId": "r1", "title": "Cited Paper", "year": 2015}},
-    ]
+    ],
 }
 
 DOI_PAPER_RESPONSE = {
@@ -91,13 +95,15 @@ def test_rate_limit_raises_typed_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(429)
+        return httpx.Response(429, headers={"Retry-After": "9"})
 
     with make_client(handler) as client:
-        with pytest.raises(ScholarRateLimitError, match="SEMANTIC_SCHOLAR_API_KEY"):
+        with pytest.raises(ScholarRateLimitError, match="SEMANTIC_SCHOLAR_API_KEY") as excinfo:
             client.search("anything")
     # One initial attempt plus one bounded retry.
     assert calls == 2
+    # The server's Retry-After hint is carried on the typed error.
+    assert excinfo.value.retry_after == 9.0
 
 
 def test_rate_limit_retries_then_succeeds() -> None:
@@ -165,10 +171,13 @@ def test_citations_and_references() -> None:
         return httpx.Response(200, json=REFERENCES_RESPONSE)
 
     with make_client(handler) as client:
-        citing = client.get_citations("ArXiv:1706.03762")
-        cited = client.get_references("ArXiv:1706.03762")
+        citing, citing_total = client.get_citations("ArXiv:1706.03762")
+        cited, cited_total = client.get_references("ArXiv:1706.03762")
     assert citing[0].title == "Citing Paper"
     assert cited[0].title == "Cited Paper"
+    # The fixtures carry no `total`, so the total is None.
+    assert citing_total is None
+    assert cited_total is None
 
 
 def test_get_tldr() -> None:
@@ -199,11 +208,15 @@ def test_search_requests_and_parses_abstracts() -> None:
 
 def test_get_citation_contexts() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("/contexts")
+        # Contexts come from the /citations endpoint with context fields,
+        # not a dedicated /contexts path (which does not exist).
+        assert request.url.path.endswith("/citations")
+        assert "contexts" in request.url.params.get("fields", "")
         return httpx.Response(200, json=CONTEXTS_RESPONSE)
 
     with make_client(handler) as client:
-        contexts = client.get_citation_contexts("ArXiv:1706.03762")
+        contexts, total = client.get_citation_contexts("ArXiv:1706.03762")
+    assert total is None  # the fixture omits the API total
     assert len(contexts) == 1
     entry = contexts[0]
     assert entry["citing"]["title"] == "Citing Paper"

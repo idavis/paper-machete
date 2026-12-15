@@ -1,8 +1,10 @@
-"""Browseable resources: the cache listing and per-watch results.
+"""Browseable resources: the cache listing, per-watch results, and templates.
 
-Resources are read-only and application-driven; these two let clients
-browse local state without invoking tools. Both are registered in
+Resources are read-only and application-driven; these let clients browse local
+state without invoking tools. The concrete resources are registered in
 metadata-only (HTTP) mode because they serve metadata, not e-print content.
+The `arxiv://paper/{id}` template serves cached e-print content, so it is
+registered only outside HTTP mode (same gate as the content tools).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from paper_machete.arxiv_client import ArxivClient
 from paper_machete.limits import ABSTRACT_SNIPPET_CHARS, DEFAULT_WATCH_RESULTS
+from paper_machete.structured import classify_error
 
 
 def register_resource_tools(server: MCPServer[Any], client: ArxivClient, cache_root: Path) -> None:
@@ -80,7 +83,11 @@ def register_resource_tools(server: MCPServer[Any], client: ArxivClient, cache_r
                 functools.partial(client.search, query, max_results=DEFAULT_WATCH_RESULTS)
             )
         except httpx.HTTPError as exc:
-            raise ToolError(f"arXiv request failed for watch {id}: {exc}") from exc
+            # Classify the failure into the same error_kind vocabulary the
+            # tools use, so a client can tell a transient arXiv failure worth
+            # retrying from a permanent one.
+            kind, _ = classify_error(exc)
+            raise ToolError(f"[{kind}] arXiv request failed for watch {id}: {exc}") from exc
         if not records:
             return f"# Watch: {watch.query}\n\nNo results.\n"
         lines = [
@@ -98,3 +105,41 @@ def register_resource_tools(server: MCPServer[Any], client: ArxivClient, cache_r
                 snippet = " ".join(record.abstract.split())[:ABSTRACT_SNIPPET_CHARS]
                 lines.append(f"  {snippet}{'…' if len(record.abstract) > 200 else ''}")
         return "\n".join(lines) + "\n"
+
+
+def register_paper_template(server: MCPServer[Any], client: ArxivClient, cache_root: Path) -> None:
+    """Register the `arxiv://paper/{id}` resource template.
+
+    A template (rather than a concrete resource) so clients can discover the
+    URI shape and its parameters. Reading it serves the cached markdown,
+    fetching and converting on a miss - the same pipeline as `read_paper`.
+    Serves e-print content, so it is registered only outside HTTP mode.
+    """
+
+    async def arxiv_paper(id: str) -> str:
+        """Cached markdown for an arXiv paper, fetched lazily on read."""
+        from paper_machete.cache_read import get_paper_markdown
+        from paper_machete.convert import ConversionError
+
+        try:
+            markdown, _ = await to_thread.run_sync(
+                functools.partial(get_paper_markdown, client, cache_root, id)
+            )
+        except (LookupError, ValueError, ConversionError) as exc:
+            raise ToolError(str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise ToolError(f"arXiv request failed for {id}: {exc}") from exc
+        return markdown
+
+    server._resource_manager.add_template(
+        arxiv_paper,
+        uri_template="arxiv://paper/{id}",
+        name="arxiv-paper",
+        title="arXiv paper (cached markdown)",
+        description=(
+            "Cached markdown for an arXiv paper, fetched lazily on read. "
+            "`id` accepts old (archive/YYMMNNN) and new (YYMM.NNNNN) arXiv ID "
+            "forms, with optional vN version."
+        ),
+        mime_type="text/markdown",
+    )

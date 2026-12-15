@@ -1,0 +1,117 @@
+# Release pipeline: build the distribution, then publish to PyPI.
+#
+# HOW TO CUT A RELEASE:
+#   1. Bump `version` in pyproject.toml on main and merge it.
+#   2. Tag the release commit and push the tag:
+#        git tag v1.2.3 && git push origin v1.2.3
+#      The v* tag push triggers this workflow: the build job runs the
+#      full gate (lint, typecheck, test, build), the publish job
+#      uploads the sdist + wheel to PyPI, and the release job creates
+#      the GitHub Release with the dist artifacts attached.
+#
+# A manual workflow_dispatch run builds and uploads the dist artifact
+# but does NOT publish (the publish job only runs for tag pushes) -
+# useful for verifying the release build without releasing.
+#
+# Publishing uses PyPI trusted publishing (OIDC): no API tokens are
+# stored. One-time setup on pypi.org: register this repo + release.yml
+# as a trusted publisher for the paper-machete project, with the `pypi`
+# GitHub environment. See the "CI and releases" section of CONTRIBUTING.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Default to read-only; the publish job opts in to id-token: write and
+# the release job to contents: write (to create the GitHub Release).
+permissions:
+  contents: read
+
+jobs:
+  # Lint, typecheck, test, and build the sdist + wheel, then upload
+  # dist/ as an artifact for the publish job.
+  #
+  # NOTE: this job runs unreviewed branch code on manual dispatch and
+  # holds no secrets - keep it that way. Anything that consumes secrets
+  # or the OIDC token belongs in the tag-gated publish job.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # build.py package runs setup itself: it creates the project .venv
+      # and installs the package with dev extras (7-day dependency
+      # cooldown enforced), then lints, typechecks, tests, and builds.
+      - name: Package (lint, typecheck, test, build)
+        run: python build.py package
+      - name: Twine check
+        # twine >= 7 is required: hatchling >= 1.32 emits Metadata-Version
+        # 2.5 (PEP 794), which twine 6.x rejects as an invalid metadata
+        # version even though PyPI accepts it.
+        #
+        # uv is not guaranteed to be on the runner PATH (build.py falls back
+        # to pip), so install uv first when missing. The cooldown applies to
+        # the twine resolution via --exclude-newer; upgrading uv itself is
+        # exempt (it is the cooldown enforcer, like hatchling/torch).
+        run: |
+          if ! command -v uv >/dev/null 2>&1; then
+            python -m pip install --upgrade uv
+          fi
+          uv tool run --exclude-newer "7 days" --with "twine>=7" twine check dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+
+  # Upload dist/ to PyPI. Runs only when this workflow was triggered by
+  # a v* tag push (see "HOW TO CUT A RELEASE" above); manual
+  # workflow_dispatch runs stop after the build job. The `pypi`
+  # environment binds the OIDC token to the pypi.org trusted-publisher
+  # configuration.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      # Trusted publishing (OIDC) - no API tokens stored.
+      id-token: write
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          # Sigstore attestations are on by default for trusted
+          # publishing; stated explicitly so they are not silently
+          # dropped in a future edit.
+          attestations: true
+
+  # Create the GitHub Release for the tag, with the sdist + wheel
+  # attached. Runs after a successful publish so the release only
+  # appears once the package is actually on PyPI.
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --title "$TAG" --generate-notes

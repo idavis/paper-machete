@@ -79,18 +79,23 @@ def read_section(
     start: int | None = None,
     end: int | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     """Read one section by heading title, or an offset range.
 
-    Papers with no headings fall back to a bounded full-text read.
+    Papers with no headings fall back to a bounded full-text read. Returns
+    the text plus window metadata (`content_length`, `is_truncated`) so
+    callers can report truncation without re-detecting the marker.
     """
     markdown, _ = get_paper_markdown(client, cache_root, raw_id)
     outline = parse_outline(markdown)
 
     if not outline:
         if len(markdown) <= max_chars:
-            return markdown
-        return markdown[:max_chars] + f"\n\n[... truncated at {max_chars} chars of {len(markdown)}]"
+            return markdown, _window_info(markdown, max_chars, 0)
+        return (
+            markdown[:max_chars] + f"\n\n[... truncated at {max_chars} chars of {len(markdown)}]",
+            _window_info(markdown, max_chars, 0),
+        )
 
     if section is not None:
         matches = [e for e in outline if e.title.lower() == section.lower()]
@@ -100,15 +105,36 @@ def read_section(
             available = ", ".join(e.title for e in outline[:MAX_ERROR_SUGGESTIONS])
             raise LookupError(f"No section matching {section!r}. Headings: {available}")
         entry = matches[0]
-        return _bound(markdown[entry.start : entry.end], markdown, max_chars)
+        return _bound(markdown[entry.start : entry.end], markdown, max_chars), _window_info(
+            markdown[entry.start : entry.end], max_chars, entry.start
+        )
 
     if start is not None:
         stop = end if end is not None else start + max_chars
-        return _bound(markdown[start:stop], markdown, max_chars)
+        window = markdown[start:stop]
+        return _bound(window, markdown, max_chars), _window_info(window, max_chars, start)
 
     # Default: first section, bounded.
     entry = outline[0]
-    return _bound(markdown[entry.start : entry.end], markdown, max_chars)
+    window = markdown[entry.start : entry.end]
+    return _bound(window, markdown, max_chars), _window_info(window, max_chars, entry.start)
+
+
+def _window_info(window: str, max_chars: int, base: int) -> dict[str, Any]:
+    """Window metadata for a section slice.
+
+    `content_length` is the full length of the selected slice (not the
+    bounded window), so callers can report the real document size;
+    `returned_chars` is what the bounded window holds; `base` is the
+    slice's absolute offset in the document, so callers can place a
+    continuation offset (`base + returned_chars`).
+    """
+    return {
+        "content_length": len(window),
+        "returned_chars": min(len(window), max_chars),
+        "is_truncated": len(window) > max_chars,
+        "base": base,
+    }
 
 
 def _bound(text: str, full: str, max_chars: int) -> str:
@@ -164,19 +190,27 @@ def search_text(
     client: ArxivClient,
     cache_root: Path,
     raw_id: str,
-    query: str,
+    query: str | list[str],
     max_matches: int = 10,
     context_chars: int = 200,
 ) -> tuple[list[dict[str, Any]], int]:
     """Case-insensitive substring search over a cached paper's markdown.
 
-    Returns matching passages (with character offsets and the enclosing
-    heading when the paper has one) plus the total match count.
+    `query` is one term or a list of terms; with several terms, a position
+    matches any of them (overlapping positions are deduplicated, so "LLM" and
+    "LLMs" do not double-count). Returns matching passages (with character
+    offsets, the enclosing heading, and the matched term) plus the total match
+    count.
     """
-    if not query:
+    if isinstance(query, str):
+        queries = [query]
+    else:
+        queries = list(query)
+    if not queries or not any(queries):
         raise ValueError("query must not be empty")
+    needles = [q.lower() for q in queries]
     markdown, _ = get_paper_markdown(client, cache_root, raw_id)
-    needle = query.lower()
+    lower = markdown.lower()
     outline = parse_outline(markdown)
 
     def heading_at(pos: int) -> str | None:
@@ -188,25 +222,103 @@ def search_text(
                 break
         return title
 
+    # Collect every (offset, term) hit, then dedupe overlapping positions so
+    # one term subsumed by another (e.g. "llm" inside "llms") counts once.
+    hits: list[tuple[int, str]] = []
+    for needle in needles:
+        idx = lower.find(needle)
+        while idx != -1:
+            hits.append((idx, needle))
+            idx = lower.find(needle, idx + len(needle))
+    hits.sort()
+    deduped: list[tuple[int, str]] = []
+    last_end = -1
+    for offset, needle in hits:
+        if offset >= last_end:
+            deduped.append((offset, needle))
+            last_end = offset + len(needle)
+
     matches: list[dict[str, Any]] = []
-    total = 0
-    idx = markdown.lower().find(needle)
-    while idx != -1:
-        total += 1
-        if len(matches) < max_matches:
-            lo = max(0, idx - context_chars)
-            hi = min(len(markdown), idx + len(query) + context_chars)
-            passage = markdown[lo:hi]
-            if lo > 0:
-                passage = "…" + passage
-            if hi < len(markdown):
-                passage = passage + "…"
-            matches.append(
+    for offset, needle in deduped[:max_matches]:
+        lo = max(0, offset - context_chars)
+        hi = min(len(markdown), offset + len(needle) + context_chars)
+        passage = markdown[lo:hi]
+        if lo > 0:
+            passage = "…" + passage
+        if hi < len(markdown):
+            passage = passage + "…"
+        matches.append(
+            {
+                "offset": offset,
+                "heading": heading_at(offset),
+                "passage": passage,
+                "matched": queries[needles.index(needle)],
+            }
+        )
+    return matches, len(deduped)
+
+
+def search_cache_text(
+    cache_root: Path,
+    query: str,
+    max_matches_per_paper: int = 3,
+    context_chars: int = 200,
+    max_papers: int = 20,
+) -> tuple[list[dict[str, Any]], int]:
+    """Case-insensitive substring search across every cached paper's markdown.
+
+    Pure local scan: only papers already in the cache are searched, and no
+    network call is made. Returns per-paper results (id, title, match count,
+    and up to `max_matches_per_paper` passages with offsets and enclosing
+    headings) plus the total number of papers with at least one match.
+    """
+    if not query:
+        raise ValueError("query must not be empty")
+    from paper_machete.cache_ops import list_cache
+
+    needle = query.lower()
+    results: list[dict[str, Any]] = []
+    for entry in list_cache(cache_root):
+        md_path = entry.path / "paper.md"
+        if not md_path.exists():
+            continue
+        markdown = md_path.read_text(encoding="utf-8")
+        lower = markdown.lower()
+        outline = parse_outline(markdown)
+
+        def heading_at(pos: int) -> str | None:
+            title: str | None = None
+            for e in outline:
+                if e.start <= pos:
+                    title = e.title
+                else:
+                    break
+            return title
+
+        matches: list[dict[str, Any]] = []
+        total = 0
+        idx = lower.find(needle)
+        while idx != -1:
+            total += 1
+            if len(matches) < max_matches_per_paper:
+                lo = max(0, idx - context_chars)
+                hi = min(len(markdown), idx + len(query) + context_chars)
+                passage = markdown[lo:hi]
+                if lo > 0:
+                    passage = "…" + passage
+                if hi < len(markdown):
+                    passage = passage + "…"
+                matches.append({"offset": idx, "heading": heading_at(idx), "passage": passage})
+            idx = lower.find(needle, idx + len(query))
+        if total:
+            results.append(
                 {
-                    "offset": idx,
-                    "heading": heading_at(idx),
-                    "passage": passage,
+                    "id": entry.id,
+                    "title": entry.title,
+                    "total": total,
+                    "matches": matches,
                 }
             )
-        idx = markdown.lower().find(needle, idx + len(query))
-    return matches, total
+            if len(results) >= max_papers:
+                break
+    return results, len(results)
